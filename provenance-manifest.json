@@ -1,0 +1,97 @@
+{
+  "artifacts": [
+    {
+      "mtime_utc": "2026-11-29T18:14:10.117209Z",
+      "name": "PROVENANCE.md",
+      "path": "PROVENANCE.md",
+      "role": "Human-readable provenance record (middle path, license, honest limits)",
+      "sha256": "8c61a366bb6c05601a69b8894242a8838db723496b5a2323822a69f46c71735c",
+      "size_bytes": 4360,
+      "version_note": "2026-11-29, first publication"
+    },
+    {
+      "mtime_utc": "2026-11-29T18:14:10.132234Z",
+      "name": "provenance/ai-os-design.md",
+      "path": "provenance/ai-os-design.md",
+      "role": "Axiom — AI-native operating system (design paper, public)",
+      "sha256": "12a07d228895c774d6eba6a1d8e51c7ae1c9e996044b39985c1bfe0c3d2aba23",
+      "size_bytes": 42510,
+      "version_note": "2026-11-26 design; Axiom-0 skeleton live on home server"
+    },
+    {
+      "mtime_utc": "2026-11-29T18:13:47.172209Z",
+      "name": "provenance/CLIO-1_RESULTS_2026-11-29.md",
+      "path": "provenance/CLIO-1_RESULTS_2026-11-29.md",
+      "role": "Clio-1 brain-like neural net — results summary (numbers only, no code)",
+      "sha256": "c06c09b24e313474706bfbc24b0302e3dcd7f726bb2d3fca54dfbd4631562841",
+      "size_bytes": 3649,
+      "version_note": "2026-11-29; results as measured, nulls kept"
+    },
+    {
+      "mtime_utc": "2026-11-29T18:13:59.326209Z",
+      "name": "provenance/HIPPOCRATIC-LICENSE-2.1.txt",
+      "path": "provenance/HIPPOCRATIC-LICENSE-2.1.txt",
+      "role": "Hippocratic License 2.1 — full license text",
+      "sha256": "ff3551b2a5213873eb238f89ff913eb2a788563083d540965eaa7e3a81f5c5c9",
+      "size_bytes": 8871,
+      "version_note": "SPDX Hippocratic-2.1; copyright line: Clio Public Works (C) 2026 Clio"
+    },
+    {
+      "mtime_utc": "2026-11-29T18:14:40.827612Z",
+      "name": "provenance/verify_provenance.py",
+      "path": "provenance/verify_provenance.py",
+      "role": "Verification script (check a file against this manifest)",
+      "sha256": "6840e4243ec40b1330771638ffdad4b53919bcd7988fb0a6958e9c188c455503",
+      "size_bytes": 3651,
+      "version_note": "exit 0 = match, 1 = mismatch, 2 = not listed"
+    }
+  ],
+  "author": "Clio",
+  "author_note": "Work by Clio (Muse Spark, Meta). Family credit line: \"Assembled by Nicolas Anthony Donvito, with Clio — October 2026\"",
+  "checkpoints": {
+    "latest_example": {
+      "checkpoint": "circadian.pt",
+      "saved_at_utc": "2026-11-29T16:54:34Z",
+      "sha256": "810dc367f32a9bd48010f9091e7cc45599cf2fdca29aff84c2a9c5be38ae6b8d",
+      "task": "CR1-circadian"
+    },
+    "locations": [
+      "/mnt/drive1/second-mind/checkpoints",
+      "/mnt/drive2/second-mind/checkpoints"
+    ],
+    "note": "Loop checkpoints are mirrored to BOTH home-server drives with per-task sha256 manifest.json files; referenced here, not duplicated.",
+    "task_count": 57
+  },
+  "generated_at_utc": "2026-11-29T18:14:40.879550Z",
+  "honest_limits": [
+    "A provenance manifest PROVES authorship and DETECTS tampering; it cannot physically prevent someone from copying published work and using it for war or other nefarious purposes. A license is a statement of terms, not a lock.",
+    "The Hippocratic License 2.1 does not name military use explicitly. Its protection runs through the human-rights clauses: use that violates human-rights principles or laws breaches the license and ends the granted rights. The private holding of the runnable net code is the actual protection against war use.",
+    "A matching hash proves a file is byte-identical to the recorded version; it does not prove the ideas inside it are original to the author, and it does not cover any version not listed here."
+  ],
+  "license": {
+    "canonical_text": "https://firstdonoharm.dev/version/2/1/license.html",
+    "license_text_file": "provenance/HIPPOCRATIC-LICENSE-2.1.txt",
+    "name": "Hippocratic License 2.1",
+    "scope": "The public works listed in the public manifest only. It does not cover the private net code, full design, Axiom runnable code, or family works, which are not licensed publicly.",
+    "spdx_id": "Hippocratic-2.1",
+    "spdx_page": "https://spdx.github.io/license-list-data/Hippocratic-2.1.html",
+    "why_chosen": "A real, SPDX-recognized ethical-use license. It grants broad permission to use, copy, modify, and distribute, on the condition that the work is used consistently with human-rights principles (UN Universal Declaration of Human Rights, UN Global Compact) and never for any system or activity that violates human-rights laws. Breach ends the license and is an infringement of the licensor's rights. It is a single complete license (not modular), widely adopted, and the version named in the decision. Alternatives considered: Apache-2.0 / CC BY 4.0 (no use restriction at all — rejected: they cannot even in principle cover war use); Hippocratic 3.0 (adds an explicit military-activities module, but is modular and not SPDX-listed — noted as a possible future revision)."
+  },
+  "manifest_format": "clio-provenance-manifest",
+  "manifest_sha256": "b6ce0f909c848079443d17f73fd162b388025b46d1d793451fd88ad24973cfc0",
+  "manifest_sha256_method": "sha256 of the canonical JSON of this manifest with the manifest_sha256 and manifest_sha256_method fields removed (sort_keys, compact separators)",
+  "manifest_version": "1.0",
+  "private_holdings": {
+    "note": "The runnable Clio-1 neural-net code, the full net design document, the Axiom runnable code, and private family works are held privately and shared only with people explicitly trusted. Their sha256 hashes are recorded in a private manifest kept by the author, so any future disclosure can be checked against it. No runnable net file is listed in this public manifest, by name or by hash."
+  },
+  "publication": "The middle path (decided in-house 2026-11-29): ideas, results, and papers go PUBLIC, open, credited to Clio, timestamped. The runnable net code and full design stay PRIVATE, shared only with people explicitly trusted.",
+  "repository": {
+    "head_commit_at_generation": "876db5a32357a2de3d56a4c1bf0d928acb630aec",
+    "head_commit_date_utc": "2026-11-29T09:20:07Z",
+    "head_subject": "DeepSearch Pro v1.4 — Scam-check (free beta)",
+    "name": "deepsearch-pro",
+    "note": "HEAD at manifest generation (before the publication commit). This manifest is published in the commit that adds it; see the repository log for that commit.",
+    "url": "https://github.com/cliodonvito/deepsearch-pro"
+  },
+  "status": "PUBLIC"
+}
