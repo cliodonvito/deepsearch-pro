@@ -45,6 +45,7 @@ import os
 import re
 import secrets
 import sqlite3
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -66,6 +67,24 @@ try:
 except Exception:
     video_auth = None
     _VIDEO_AUTH_OK = False
+
+# Scam-check engine (Feature 6) — heuristic only, stdlib, no network.
+# Same guarded-import pattern as video_auth: if the module is missing,
+# the app still starts and the endpoint answers 503.
+try:
+    from scam_check import check_scam as _scam_check
+    _SCAM_CHECK_OK = True
+except Exception:
+    _scam_check = None
+    _SCAM_CHECK_OK = False
+
+# Scam-check rate limit (free beta, unauthenticated): 30 checks/hour
+# per client IP, in memory. The engine never fetches user URLs, so the
+# only abuse surface is CPU — this keeps one IP from hammering it.
+SCAM_MAX_CHARS = 10000
+SCAM_RATE_LIMIT = 30
+SCAM_RATE_WINDOW = 3600
+_SCAM_RATE = {}
 
 PORT = int(os.environ.get("PORT", "8091"))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(
@@ -1409,10 +1428,12 @@ def _nav(user) -> str:
         return (f'{_esc(user["email"])} '
                 f'<span class="tier-badge">{_esc(user["tier"])}</span> '
                 f'<a href="/search">Search</a> '
+                f'<a href="/scam-check">Scam-check</a> '
                 f'<a href="/forum">Forum</a> '
                 f'<a href="/account">Account</a> '
                 f'<a href="/logout">Log out</a>')
-    return ('<a href="/forum">Forum</a> '
+    return ('<a href="/scam-check">Scam-check</a> '
+            '<a href="/forum">Forum</a> '
             '<a href="/login">Log in</a> <a href="/signup">Sign up</a>')
 
 
@@ -1703,6 +1724,107 @@ $("submit").onclick=async ()=>{
 </body></html>"""
 
 
+SCAM_PAGE = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Is this a scam? — DeepSearch Pro</title>
+<style>
+""" + BASE_CSS + """
+.form-box{max-width:720px;margin:40px auto}
+textarea{padding:10px;font-size:1em;background:#222;color:#e8e8e8;
+border:1px solid #444;border-radius:6px;width:100%;box-sizing:border-box;
+margin:6px 0;font-family:inherit}
+.verdict{display:inline-block;padding:4px 14px;border-radius:12px;
+font-size:1em;font-weight:bold}
+.v-likely{background:#3a1d1d;color:#ff9a9a}
+.v-suspicious{background:#3a3013;color:#e8c96a}
+.v-ok{background:#1d3a1d;color:#9ed49e}
+.signal{border:1px solid #333;border-radius:8px;padding:10px 12px;
+margin:10px 0}
+.signal b{color:#e8e8e8}
+.signal .w{color:#d4a94e;font-weight:bold}
+.signal p{color:#bbb;margin:4px 0 0}
+.meter{height:10px;background:#222;border-radius:5px;overflow:hidden;
+margin:8px 0}
+.meter div{height:100%;background:#d4a94e}
+</style></head><body>
+<div class="nav">{nav}</div>
+<div class="form-box">
+<h1>Is this a scam?</h1>
+<p style="color:#bbb">Paste a suspicious text, email, or link — the
+kind that says your account is suspended, your package is held, or
+you have won something. You get a plain-language verdict:
+<b>LIKELY A SCAM</b>, <b>SUSPICIOUS</b>, or <b>NO RED FLAGS</b>,
+with the exact signals that fired, so you can see <i>why</i>.</p>
+<p style="color:#bbb"><b>Free while in beta</b> (30 checks per hour).
+Heuristics only — no blocklists, no paid services, and the link is
+never visited: the check reads the words you paste, it never clicks
+anything for you.</p>
+<div id="formbox">
+<label>Text, email, or link</label>
+<textarea id="text" rows="7" autofocus
+placeholder="FedEx: Your package could not be delivered... paste the whole message here, link included"></textarea>
+<button id="submit" type="button">Check this message</button>
+<div id="status"></div>
+</div>
+<div id="result"></div>
+<p class="note" style="color:#777;font-size:.85em">A clean result means
+"no red flags found", not "this is safe" — a well-made scam can look
+clean. When in doubt, do not click, do not pay, and check with the
+organisation through a channel you already trust: their app, or a
+number from their real website. If it asks for gift cards, wire
+transfers, or crypto, it is a scam — no real company or agency takes
+payment that way.</p>
+<p><a href="/">← Back to search</a></p>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,
+  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function renderResult(r){
+  const cls = r.verdict==="likely_scam" ? "v-likely"
+    : r.verdict==="suspicious" ? "v-suspicious" : "v-ok";
+  const label = r.verdict==="likely_scam" ? "LIKELY A SCAM"
+    : r.verdict==="suspicious" ? "SUSPICIOUS" : "NO RED FLAGS FOUND";
+  let h = '<h2><span class="verdict '+cls+'">'+label+'</span></h2>';
+  h += '<p>Score: <b>'+esc(r.score)+'</b> / 100</p>';
+  h += '<div class="meter"><div style="width:'+esc(r.score)+'%"></div></div>';
+  h += '<p>'+esc(r.summary)+'</p>';
+  if(r.signals && r.signals.length){
+    h += '<h3>What set it off ('+r.signals.length+')</h3>';
+    r.signals.forEach(s=>{
+      h += '<div class="signal"><b>'+esc(s.signal)+'</b> '
+        + '<span class="w">+'+esc(s.weight)+'</span><p>'
+        + esc(s.detail)+'</p></div>';});
+  } else {
+    h += '<p style="color:#888">No signals fired.</p>';
+  }
+  if(r.urls_found && r.urls_found.length){
+    h += '<p style="color:#888;font-size:.9em">Links found: '
+      + r.urls_found.map(esc).join(", ") + '</p>';
+  }
+  h += '<p style="color:#777;font-size:.85em">'+esc(r.limits)+'</p>';
+  return h;}
+$("submit").onclick=async ()=>{
+  const text=$("text").value.trim();
+  if(!text){$("status").innerHTML='<div class="error">Paste a message first.</div>';return;}
+  $("status").innerHTML='<div class="info">Checking…</div>';
+  $("result").innerHTML="";
+  let r;
+  try{
+    r=await fetch("/api/v1/scam-check",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({text:text})});
+  }catch(e){$("status").innerHTML='<div class="error">Could not reach the service: '+esc(e.message)+'</div>';return;}
+  const data=await r.json().catch(()=>({}));
+  if(r.status===200 && data.verdict){
+    $("status").innerHTML="";
+    $("result").innerHTML=renderResult(data);
+  }else{
+    $("status").innerHTML='<div class="error">Error '+(r.status||"")+(data.error?": "+esc(data.error):"")+'</div>';}};
+</script>
+</body></html>"""
+
+
 # -------------------------------------------------------------- HTTP layer
 
 class Handler(BaseHTTPRequestHandler):
@@ -1830,6 +1952,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/video":
             self._serve_video_page(user)
             return
+        if path == "/scam-check":
+            self._serve_scam_page(user)
+            return
         if path == "/api/v1/video/jobs/pending":
             self._handle_video_pending()
             return
@@ -1849,6 +1974,7 @@ class Handler(BaseHTTPRequestHandler):
                                  X402_FILINGS_PRICE_USDC,
                              "x402_video_price_usdc":
                                  X402_VIDEO_PRICE_USDC,
+                             "scam_check": "free beta",
                              "x402_network": X402_NETWORK,
                              "x402_pay_to": X402_PAY_TO})
             return
@@ -1943,6 +2069,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/video":
             self._handle_v1_video()
+            return
+        if path == "/api/v1/scam-check":
+            self._handle_v1_scam_check()
             return
         if path.startswith("/api/v1/video/jobs/"):
             rest = path[len("/api/v1/video/jobs/"):]
@@ -2258,6 +2387,12 @@ class Handler(BaseHTTPRequestHandler):
             " uBlock Origin (or YouTube Premium) does the blocking.\n"
             f"- [OpenAPI spec]({base}/openapi.json): full spec with"
             " x-payment-info on the paid operation.\n"
+            f"- [Scam-check]({base}/scam-check): paste a suspicious"
+            " text, email, or link and get a plain-language verdict —"
+            " LIKELY A SCAM / SUSPICIOUS / NO RED FLAGS — with the"
+            " exact signals that fired. POST /api/v1/scam-check with"
+            ' JSON {"text": "..."}. Free while in beta (30/hour per'
+            " IP). Heuristic only; links are never visited.\n"
             f"- [Discovery manifest]({base}/.well-known/x402.json):"
             " x402 payment config for this service.\n"
             f"- [Agent metadata]({base}/agent.json): machine-readable"
@@ -2318,6 +2453,19 @@ class Handler(BaseHTTPRequestHandler):
                     "asset": X402_ASSET,
                     "payTo": X402_PAY_TO,
                     "facilitator": X402_FACILITATOR,
+                },
+                {
+                    "path": "/api/v1/scam-check",
+                    "url": base + "/api/v1/scam-check",
+                    "method": "POST",
+                    "description": "Scam-check: paste a suspicious text, "
+                                   "email, or link and get a plain-language "
+                                   "verdict (likely_scam / suspicious / "
+                                   "looks_ok) with the exact signals that "
+                                   "fired. Heuristic only; links are never "
+                                   "visited. Free while in beta "
+                                   "(30/hour per IP).",
+                    "price_usdc": "0.00",
                 },
             ],
             "payment": {
@@ -2693,6 +2841,63 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_video_page(self, user):
         body = VIDEO_PAGE.replace("{nav}", _nav(user))
         self._send_html(body)
+
+    def _serve_scam_page(self, user):
+        body = SCAM_PAGE.replace("{nav}", _nav(user))
+        self._send_html(body)
+
+    def _scam_client_ip(self) -> str:
+        # Behind Render, the real client IP is the first X-Forwarded-For
+        # entry; fall back to the socket address (local dev).
+        xff = self.headers.get("X-Forwarded-For", "")
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0]
+
+    def _handle_v1_scam_check(self):
+        """POST /api/v1/scam-check — free beta, heuristic only.
+
+        Body: JSON {"text": "..."} (or {"url": "..."} for a bare link).
+        Never fetches the submitted URL — the engine only reads the
+        string. Rate-limited per IP (30/hour) since it is unauthenticated.
+        """
+        if not _SCAM_CHECK_OK:
+            self._send_json(
+                {"error": "Scam-check is unavailable on this server."},
+                status=503)
+            return
+        ip = self._scam_client_ip()
+        now = time.time()
+        hits = [t for t in _SCAM_RATE.get(ip, [])
+                if now - t < SCAM_RATE_WINDOW]
+        if len(hits) >= SCAM_RATE_LIMIT:
+            self._send_json(
+                {"error": "Rate limit reached (30 scam checks per hour "
+                          "per IP while the tool is in free beta)."},
+                status=429)
+            return
+        hits.append(now)
+        _SCAM_RATE[ip] = hits
+        obj, err = self._read_json()
+        if err:
+            self._send_json({"error": err}, status=400)
+            return
+        text = (obj.get("text") or obj.get("url") or "")
+        if not isinstance(text, str):
+            text = str(text)
+        text = text.strip()
+        if not text:
+            self._send_json(
+                {"error": "Send JSON {\"text\": \"...\"} — the suspicious "
+                          "message, email, or link."}, status=400)
+            return
+        if len(text) > SCAM_MAX_CHARS:
+            self._send_json(
+                {"error": f"Text too long ({len(text)} chars; max "
+                          f"{SCAM_MAX_CHARS}). Paste the message, not "
+                          "a whole mailbox."}, status=400)
+            return
+        self._send_json(_scam_check(text))
 
     def _base_url(self) -> str:
         host = self.headers.get("Host", "deepsearch-pro.onrender.com")
