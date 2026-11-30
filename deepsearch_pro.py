@@ -1954,6 +1954,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/filings":
             self._handle_v1_filings(params)
             return
+        if path == "/api/v1/video":
+            # GET answers the same 402 challenge as POST: the route is
+            # POST-only for work, but a bare GET must return payment
+            # terms (not 404) so x402 directories can probe it — the
+            # same auth-first rule as search and filings. Added
+            # 2026-11-30 after x402dash rejected registration with
+            # "Endpoint must return HTTP 402".
+            self._send_402_video(self._base_url())
+            return
         if path == "/video":
             self._serve_video_page(user)
             return
