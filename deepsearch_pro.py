@@ -730,6 +730,11 @@ def x402_requirements(base_url: str) -> dict:
                                  "url": "https://example.com",
                                  "snippet": "A short excerpt.",
                                  "source": "Semantic Scholar"}]},
+                # PayAPI Market's pre-check reads
+                # extensions.bazaar.info.input for its test call; the
+                # spec field above (exampleInput) was not picked up.
+                # Same query Chet Parker used in his 30 Nov 2026 check.
+                "info": {"input": {"q": "how does photosynthesis work"}},
             }
         },
     }
