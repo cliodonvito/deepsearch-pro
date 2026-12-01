@@ -1162,6 +1162,14 @@ def video_x402_requirements(base_url: str) -> dict:
                     "status": "pending",
                     "result_url": "/api/v1/video/jobs/"
                                   "vj_0123456789abcdef01234567"},
+                # PayAPI Market's pre-check reads
+                # extensions.bazaar.info.input for its test call; the
+                # spec field above (exampleInput) was not picked up.
+                # Same video as exampleInput. Added 2026-11-30, ahead
+                # of PayAPI's paid $0.10 video test — the same gap
+                # that blocked the search and filings listings.
+                "info": {"input": {
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
             }
         },
     }
