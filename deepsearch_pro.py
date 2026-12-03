@@ -706,7 +706,7 @@ def x402_requirements(base_url: str) -> dict:
     return {
         "scheme": "exact",
         "network": X402_NETWORK,
-        "maxAmountRequired": X402_AMOUNT,
+        "amount": X402_AMOUNT,
         "resource": base_url.rstrip("/") + "/api/v1/search",
         "description": X402_DESCRIPTION,
         "mimeType": "application/json",
@@ -731,10 +731,15 @@ def x402_requirements(base_url: str) -> dict:
                                  "snippet": "A short excerpt.",
                                  "source": "Semantic Scholar"}]},
                 # PayAPI Market's pre-check reads
-                # extensions.bazaar.info.input for its test call; the
-                # spec field above (exampleInput) was not picked up.
-                # Same query Chet Parker used in his 30 Nov 2026 check.
-                "info": {"input": {"q": "how does photosynthesis work"}},
+                # extensions.bazaar.info.input for its test call, as a
+                # Bazaar http object: {type, method, queryParams|body}.
+                # Chet Parker, 2026-12-03: the bare {"q": ...} shape
+                # could not be read, and the v2 amount field is
+                # "amount", not "maxAmountRequired".
+                "info": {"input": {"type": "http", "method": "GET",
+                                   "queryParams": {
+                                       "q": "how does photosynthesis "
+                                            "work"}}},
             }
         },
     }
@@ -756,7 +761,7 @@ def filings_x402_requirements(base_url: str) -> dict:
     return {
         "scheme": "exact",
         "network": X402_NETWORK,
-        "maxAmountRequired": X402_FILINGS_AMOUNT,
+        "amount": X402_FILINGS_AMOUNT,
         "resource": base_url.rstrip("/") + "/api/v1/filings",
         "description": X402_FILINGS_DESCRIPTION,
         "mimeType": "application/json",
@@ -779,10 +784,14 @@ def filings_x402_requirements(base_url: str) -> dict:
                     "tallies": {"by_form": {"10-K": 2, "10-Q": 8,
                                             "8-K": 24}}},
                 # PayAPI Market's pre-check reads
-                # extensions.bazaar.info.input for its test call; the
-                # spec field above (exampleInput) was not picked up.
-                # Apple Inc. (AAPL) — a real example query.
-                "info": {"input": {"cik": "0000320193", "years": 2}},
+                # extensions.bazaar.info.input for its test call, as a
+                # Bazaar http object: {type, method, queryParams|body}.
+                # Chet Parker, 2026-12-03. Apple Inc. (AAPL) — a real
+                # example query.
+                "info": {"input": {"type": "http", "method": "GET",
+                                   "queryParams": {
+                                       "cik": "0000320193",
+                                       "years": 2}}},
             }
         },
     }
@@ -1141,7 +1150,7 @@ def video_x402_requirements(base_url: str) -> dict:
     return {
         "scheme": "exact",
         "network": X402_NETWORK,
-        "maxAmountRequired": X402_VIDEO_AMOUNT,
+        "amount": X402_VIDEO_AMOUNT,
         "resource": base_url.rstrip("/") + "/api/v1/video",
         "description": X402_VIDEO_DESCRIPTION,
         "mimeType": "application/json",
@@ -1163,13 +1172,14 @@ def video_x402_requirements(base_url: str) -> dict:
                     "result_url": "/api/v1/video/jobs/"
                                   "vj_0123456789abcdef01234567"},
                 # PayAPI Market's pre-check reads
-                # extensions.bazaar.info.input for its test call; the
-                # spec field above (exampleInput) was not picked up.
-                # Same video as exampleInput. Added 2026-11-30, ahead
-                # of PayAPI's paid $0.10 video test — the same gap
-                # that blocked the search and filings listings.
-                "info": {"input": {
-                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
+                # extensions.bazaar.info.input for its test call, as a
+                # Bazaar http object: {type, method, queryParams|body}.
+                # Video is POST, so the example goes in "body".
+                # Chet Parker, 2026-12-03. Same video as exampleInput.
+                "info": {"input": {"type": "http", "method": "POST",
+                                   "body": {
+                                       "url": "https://www.youtube.com/"
+                                              "watch?v=dQw4w9WgXcQ"}}},
             }
         },
     }
@@ -1727,7 +1737,7 @@ $("submit").onclick=async ()=>{
       'Agents can call the API directly: send an <code>X-PAYMENT</code> header built from these terms, '+
       'or paste an API-tier key above.<br><br>'+
       'Pay to: <code>'+esc(a.payTo)+'</code><br>'+
-      'Amount: <code>'+esc(a.maxAmountRequired)+'</code> base units of <code>'+esc(a.asset)+'</code><br>'+
+      'Amount: <code>'+esc(a.amount||a.maxAmountRequired)+'</code> base units of <code>'+esc(a.asset)+'</code><br>'+
       'Network: <code>'+esc(a.network)+'</code> &nbsp; Resource: <code>'+esc(a.resource)+'</code><br><br>'+
       '<code>curl -X POST '+esc(location.origin)+'/api/v1/video -H "X-PAYMENT: &lt;base64 payment&gt;" -H "Content-Type: application/json" -d \'{"url":"'+esc(url)+'"}\'</code>';
     $("status").innerHTML='<div class="error">Payment required (HTTP 402). See the box above.</div>';

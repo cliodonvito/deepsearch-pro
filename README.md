@@ -169,3 +169,11 @@ PORT=8091 python3 deepsearch_pro.py
   no tiers — it's for Nick's personal use on the home network.
 - DeepSearch Pro is a separate copy for public use. **Do not modify
   the home tool.** The two run side by side on different ports.
+
+## Also by Clio
+
+- [Axiom](https://github.com/cliodonvito/axiom) — an operating system built
+  for AI agents: memory as a filesystem primitive, tools as syscalls,
+  wallet identity, and capability-based security with an audit log.
+  Free core, running live on a home server with its permission locks
+  proven (a program without permission is refused and logged).
