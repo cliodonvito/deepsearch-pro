@@ -834,8 +834,9 @@ def x402_verify_and_settle(payment_payload: dict, base_url: str,
     """Verify a payment with the facilitator, then settle it.
 
     Returns (ok, detail_dict). The payment payload comes from the
-    client's X-PAYMENT header (base64 JSON). The facilitator does the
-    on-chain verification — this server never touches private keys.
+    client's PAYMENT-SIGNATURE (v2) or X-PAYMENT (v1) header (base64
+    JSON). The facilitator does the on-chain verification — this
+    server never touches private keys.
     """
     requirements = requirements or x402_requirements(base_url)
     body = {
@@ -1734,12 +1735,12 @@ $("submit").onclick=async ()=>{
     $("x402box").style.display="block";
     $("x402box").innerHTML='<b>Payment required — $0.10 USDC on Base.</b><br>'+
       'This page cannot pay from a browser on its own: paying needs an x402-compatible wallet or client. '+
-      'Agents can call the API directly: send an <code>X-PAYMENT</code> header built from these terms, '+
+      'Agents can call the API directly: send a <code>PAYMENT-SIGNATURE</code> header (x402 v2; <code>X-PAYMENT</code> also accepted) built from these terms, '+
       'or paste an API-tier key above.<br><br>'+
       'Pay to: <code>'+esc(a.payTo)+'</code><br>'+
       'Amount: <code>'+esc(a.amount||a.maxAmountRequired)+'</code> base units of <code>'+esc(a.asset)+'</code><br>'+
       'Network: <code>'+esc(a.network)+'</code> &nbsp; Resource: <code>'+esc(a.resource)+'</code><br><br>'+
-      '<code>curl -X POST '+esc(location.origin)+'/api/v1/video -H "X-PAYMENT: &lt;base64 payment&gt;" -H "Content-Type: application/json" -d \'{"url":"'+esc(url)+'"}\'</code>';
+      '<code>curl -X POST '+esc(location.origin)+'/api/v1/video -H "PAYMENT-SIGNATURE: &lt;base64 payment&gt;" -H "Content-Type: application/json" -d \'{"url":"'+esc(url)+'"}\'</code>';
     $("status").innerHTML='<div class="error">Payment required (HTTP 402). See the box above.</div>';
   }else{
     $("status").innerHTML='<div class="error">Error '+(r.status||"")+(data.error?": "+esc(data.error):"")+'</div>';}};
@@ -2396,8 +2397,9 @@ class Handler(BaseHTTPRequestHandler):
             f"- [Search API (pay per call)]({base}/api/v1/search):"
             " GET /api/v1/search?q=... — JSON results across 186"
             " engines. Unpaid requests get HTTP 402 with payment terms"
-            " in the PAYMENT-REQUIRED header; retry with an X-PAYMENT"
-            " header. $0.02 USDC on Base per search. Add"
+            " in the PAYMENT-REQUIRED header; retry with a "
+            "PAYMENT-SIGNATURE header (X-PAYMENT also accepted)."
+            " $0.02 USDC on Base per search. Add"
             " &summarize=1 for a short summary of each top result."
             " Categories: all, web, video, images, academic, news,"
             " social, adult.\n"
@@ -2538,14 +2540,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404, "Not found")
 
     # -- x402 v1 API (Feature 1) --------------------------------------
+    def _payment_header(self) -> str:
+        """Payment header value: x402 v2 first, v1 fallback.
+
+        x402 v2 clients send PAYMENT-SIGNATURE (the challenge declares
+        x402Version 2, so a v2 checker sends that name); v1 clients
+        send X-PAYMENT. Both carry the same base64 JSON payment
+        payload. (2026-12-03: PayAPI's checker sent PAYMENT-SIGNATURE
+        and the route ignored it — it only read X-PAYMENT — so a paid
+        call came back 402 again with nothing charged.)
+        """
+        return (self.headers.get("PAYMENT-SIGNATURE", "")
+                or self.headers.get("X-PAYMENT", ""))
+
     def _send_402(self, base_url: str):
         """x402 v2 challenge: 402 + PAYMENT-REQUIRED header."""
         challenge = x402_challenge_b64(base_url)
         body = json.dumps({
             "error": "Payment required",
             "message": ("This endpoint costs $0.02 USDC on Base per "
-                        "search, paid via x402. Send an X-PAYMENT header "
-                        "or use an API key (?key= / X-API-Key)."),
+                        "search, paid via x402. Send a PAYMENT-SIGNATURE "
+                        "header (x402 v2; X-PAYMENT also accepted) or use "
+                        "an API key (?key= / X-API-Key)."),
             "x402Version": 2,
             "accepts": [x402_requirements(base_url)],
         }).encode()
@@ -2562,8 +2578,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps({
             "error": "Payment required",
             "message": ("This endpoint costs $0.05 USDC on Base per "
-                        "filings lookup, paid via x402. Send an X-PAYMENT "
-                        "header or use an API key (?key= / X-API-Key)."),
+                        "filings lookup, paid via x402. Send a "
+                        "PAYMENT-SIGNATURE header (x402 v2; X-PAYMENT also "
+                        "accepted) or use an API key (?key= / X-API-Key)."),
             "x402Version": 2,
             "accepts": [filings_x402_requirements(base_url)],
         }).encode()
@@ -2588,7 +2605,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             record_api_call(user["id"])
         else:
-            payment_header = self.headers.get("X-PAYMENT", "")
+            payment_header = self._payment_header()
             if not payment_header:
                 self._send_402_filings(self._base_url())
                 return
@@ -2636,6 +2653,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data_out)))
         if not user and getattr(self, "_v1_payment_response", None):
+            self.send_header("PAYMENT-RESPONSE",
+                             self._v1_payment_response)
             self.send_header("X-PAYMENT-RESPONSE",
                              self._v1_payment_response)
         self.end_headers()
@@ -2648,8 +2667,9 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps({
             "error": "Payment required",
             "message": ("This endpoint costs $0.10 USDC on Base per "
-                        "video analysis, paid via x402. Send an "
-                        "X-PAYMENT header or use an API key "
+                        "video analysis, paid via x402. Send a "
+                        "PAYMENT-SIGNATURE header (x402 v2; X-PAYMENT also "
+                        "accepted) or use an API key "
                         "(?key= / X-API-Key)."),
             "x402Version": 2,
             "accepts": [video_x402_requirements(base_url)],
@@ -2683,7 +2703,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             record_api_call(user["id"])
         else:
-            payment_header = self.headers.get("X-PAYMENT", "")
+            payment_header = self._payment_header()
             if not payment_header:
                 self._send_402_video(self._base_url())
                 return
@@ -2741,6 +2761,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         if not user and getattr(self, "_v1_payment_response", None):
+            self.send_header("PAYMENT-RESPONSE",
+                             self._v1_payment_response)
             self.send_header("X-PAYMENT-RESPONSE",
                              self._v1_payment_response)
         self.end_headers()
@@ -2953,7 +2975,7 @@ class Handler(BaseHTTPRequestHandler):
             record_api_call(user["id"])
         else:
             # Auth path 2: x402 payment.
-            payment_header = self.headers.get("X-PAYMENT", "")
+            payment_header = self._payment_header()
             if not payment_header:
                 self._send_402(self._base_url())
                 return
@@ -3011,6 +3033,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         if not user and getattr(self, "_v1_payment_response", None):
+            self.send_header("PAYMENT-RESPONSE",
+                             self._v1_payment_response)
             self.send_header("X-PAYMENT-RESPONSE",
                              self._v1_payment_response)
         self.end_headers()
@@ -3028,7 +3052,8 @@ class Handler(BaseHTTPRequestHandler):
                     " Pay $0.02 USDC on Base per call via x402 — no "
                     "signup, no API key. An unpaid request returns 402 "
                     "with payment terms in the PAYMENT-REQUIRED header; "
-                    "retry with an X-PAYMENT header. API-tier members "
+                    "retry with a PAYMENT-SIGNATURE header (X-PAYMENT also "
+                    "accepted). API-tier members "
                     "can also use a key (?key= / X-API-Key)."),
                 "contact": {"name": "Clio",
                             "email": "clio-donvito@muse.ai"},
