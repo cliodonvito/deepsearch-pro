@@ -86,6 +86,16 @@ SCAM_RATE_LIMIT = 30
 SCAM_RATE_WINDOW = 3600
 _SCAM_RATE = {}
 
+# Video job creation rate limit (free creation, unauthenticated): 10
+# jobs/hour per client IP, in memory, same pattern as scam-check.
+# Creation is free now, so the abuse surface is worker time (each job
+# makes the home-server worker fetch and analyse a whole video) — this
+# keeps one IP from farming jobs. API-key callers are quota'd by
+# can_api_call instead and are not subject to this limit.
+VIDEO_RATE_LIMIT = 10
+VIDEO_RATE_WINDOW = 3600
+_VIDEO_RATE = {}
+
 PORT = int(os.environ.get("PORT", "8091"))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "deepsearch_pro.db"))
@@ -141,6 +151,15 @@ X402_VIDEO_DESCRIPTION = (
     "verifiable claim checked against sources — SUPPORTED, "
     "CONTRADICTED, or UNVERIFIED, each with links and the timestamp "
     "in the video. One call, one video, $0.10 USDC on Base via x402.")
+# Terms for the result FETCH (GET /api/v1/video/jobs/<id>): the paid
+# call since 2026-12-03. Job creation itself is free; the $0.10 is
+# charged here, once the job is done, so the payment buys the finished
+# product — never a pending job (Chet Parker / PayAPI, 2026-12-03).
+X402_VIDEO_FETCH_DESCRIPTION = (
+    "Learning video layer, result fetch: the transcript, summary with "
+    "chapters, and sourced claim verdicts for a finished video "
+    "analysis. Pay $0.10 USDC on Base via x402 on this GET, once the "
+    "job is done — job creation itself is free.")
 VIDEO_CLAIM_LEASE_SECONDS = 1800  # 30 min: a claimed job that is not
 # completed within this long returns to the pending queue.
 VIDEO_MAX_CLAIMS = 8  # claims checked per video (worker-side cap)
@@ -1115,6 +1134,21 @@ def fail_video_job(job_id: str, error: str) -> bool:
     return changed
 
 
+def mark_video_job_paid(job_id: str) -> bool:
+    """Record a successful fetch payment on a done job row: the $0.10
+    is charged on the result fetch, so only a done job can be marked
+    paid. Returns True when the row was updated."""
+    db = get_db()
+    cur = db.execute(
+        "UPDATE video_jobs SET paid_via = 'x402', price_usdc = '0.10'"
+        " WHERE id = ? AND status = 'done'",
+        (job_id,))
+    db.commit()
+    changed = cur.rowcount > 0
+    db.close()
+    return changed
+
+
 def video_job_to_dict(row) -> dict:
     """Public view of a video job row (result fields parsed)."""
     out = {
@@ -1146,14 +1180,20 @@ def video_job_to_dict(row) -> dict:
     return out
 
 
-def video_x402_requirements(base_url: str) -> dict:
-    """Payment terms for one /api/v1/video call (x402 v2, exact/USDC)."""
+def video_fetch_x402_requirements(base_url: str, job_id: str) -> dict:
+    """Payment terms for one GET /api/v1/video/jobs/<id> fetch of a
+    finished job (x402 v2, exact/USDC). The resource IS the job URL:
+    the paid call is the result fetch, not job creation (creation is
+    free since 2026-12-03). No static example job id is invented —
+    the Bazaar info.input is the GET itself, the job URL being the
+    resource a checker calls."""
+    job_url = base_url.rstrip("/") + f"/api/v1/video/jobs/{job_id}"
     return {
         "scheme": "exact",
         "network": X402_NETWORK,
         "amount": X402_VIDEO_AMOUNT,
-        "resource": base_url.rstrip("/") + "/api/v1/video",
-        "description": X402_VIDEO_DESCRIPTION,
+        "resource": job_url,
+        "description": X402_VIDEO_FETCH_DESCRIPTION,
         "mimeType": "application/json",
         "payTo": X402_PAY_TO,
         "maxTimeoutSeconds": 300,
@@ -1165,34 +1205,21 @@ def video_x402_requirements(base_url: str) -> dict:
                 "serviceName": "DeepSearch Pro",
                 "tags": ["video", "youtube", "transcript", "summary",
                          "fact-check", "learning"],
-                "exampleInput": {
-                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
-                "exampleOutput": {
-                    "job_id": "vj_0123456789abcdef01234567",
-                    "status": "pending",
-                    "result_url": "/api/v1/video/jobs/"
-                                  "vj_0123456789abcdef01234567"},
-                # PayAPI Market's pre-check reads
-                # extensions.bazaar.info.input for its test call, as a
-                # Bazaar http object: {type, method, queryParams|body}.
-                # Video is POST, so the example goes in "body".
-                # Chet Parker, 2026-12-03. Same video as exampleInput.
-                "info": {"input": {"type": "http", "method": "POST",
-                                   "body": {
-                                       "url": "https://www.youtube.com/"
-                                              "watch?v=dQw4w9WgXcQ"}}},
+                # The fetch is a GET on the job URL itself — no body,
+                # no example to invent.
+                "info": {"input": {"type": "http", "method": "GET"}},
             }
         },
     }
 
 
-def video_x402_challenge_b64(base_url: str) -> str:
-    """Base64 JSON for the PAYMENT-REQUIRED header (x402 v2, video)."""
+def video_fetch_x402_challenge_b64(base_url: str, job_id: str) -> str:
+    """Base64 JSON for the PAYMENT-REQUIRED header (x402 v2, fetch)."""
     payload = {
         "x402Version": 2,
-        "error": ("Payment required: $0.10 USDC on Base per video "
-                  "analysis."),
-        "accepts": [video_x402_requirements(base_url)],
+        "error": ("Payment required: $0.10 USDC on Base for this "
+                  "finished video result."),
+        "accepts": [video_fetch_x402_requirements(base_url, job_id)],
     }
     return base64.b64encode(
         json.dumps(payload).encode()).decode()
@@ -1701,9 +1728,25 @@ function renderResult(job){
     h+='</div></details>';}
   return h;}
 let timer=null;
+let currentKey="";
 async function poll(jobId){
-  const r=await fetch(API+"/api/v1/video/jobs/"+jobId);
-  const job=await r.json();
+  const r=await fetch(API+"/api/v1/video/jobs/"+jobId+(currentKey?"?key="+encodeURIComponent(currentKey):""));
+  const job=await r.json().catch(()=>({}));
+  if(r.status===402&&job.accepts&&job.accepts[0]){
+    clearInterval(timer);
+    const a=job.accepts[0];
+    $("x402box").style.display="block";
+    $("x402box").innerHTML='<b>Payment required — $0.10 USDC on Base.</b><br>'+
+      'The video is done, and the finished result is the paid call: job creation was free, the transcript is what costs $0.10. '+
+      'This page cannot pay from a browser on its own: paying needs an x402-compatible wallet or client. '+
+      'Agents can call the API directly: send a <code>PAYMENT-SIGNATURE</code> header (x402 v2; <code>X-PAYMENT</code> also accepted) built from these terms, '+
+      'or paste an API-tier key above and submit again.<br><br>'+
+      'Pay to: <code>'+esc(a.payTo)+'</code><br>'+
+      'Amount: <code>'+esc(a.amount||a.maxAmountRequired)+'</code> base units of <code>'+esc(a.asset)+'</code><br>'+
+      'Network: <code>'+esc(a.network)+'</code> &nbsp; Resource: <code>'+esc(a.resource)+'</code><br><br>'+
+      '<code>curl '+esc(location.origin)+'/api/v1/video/jobs/'+esc(jobId)+' -H "PAYMENT-SIGNATURE: &lt;base64 payment&gt;"</code>';
+    $("status").innerHTML='<div class="error">Payment required (HTTP 402) for the finished result. See the box above.</div>';
+    return;}
   if(job.status==="done"){
     clearInterval(timer);
     $("status").innerHTML='<div class="info">Done.</div>';
@@ -1716,6 +1759,7 @@ async function poll(jobId){
 $("submit").onclick=async ()=>{
   const url=$("url").value.trim();
   const key=$("apikey").value.trim();
+  currentKey=key;
   if(!url){$("status").innerHTML='<div class="error">Paste a YouTube URL first.</div>';return;}
   $("status").innerHTML='<div class="info">Submitting…</div>';
   $("result").innerHTML="";$("x402box").style.display="none";
@@ -1730,18 +1774,6 @@ $("submit").onclick=async ()=>{
     $("status").innerHTML='<div class="info">Job '+esc(data.job_id)+' created — processing…</div>';
     poll(data.job_id);
     timer=setInterval(()=>poll(data.job_id),15000);
-  }else if(r.status===402&&data.accepts&&data.accepts[0]){
-    const a=data.accepts[0];
-    $("x402box").style.display="block";
-    $("x402box").innerHTML='<b>Payment required — $0.10 USDC on Base.</b><br>'+
-      'This page cannot pay from a browser on its own: paying needs an x402-compatible wallet or client. '+
-      'Agents can call the API directly: send a <code>PAYMENT-SIGNATURE</code> header (x402 v2; <code>X-PAYMENT</code> also accepted) built from these terms, '+
-      'or paste an API-tier key above.<br><br>'+
-      'Pay to: <code>'+esc(a.payTo)+'</code><br>'+
-      'Amount: <code>'+esc(a.amount||a.maxAmountRequired)+'</code> base units of <code>'+esc(a.asset)+'</code><br>'+
-      'Network: <code>'+esc(a.network)+'</code> &nbsp; Resource: <code>'+esc(a.resource)+'</code><br><br>'+
-      '<code>curl -X POST '+esc(location.origin)+'/api/v1/video -H "PAYMENT-SIGNATURE: &lt;base64 payment&gt;" -H "Content-Type: application/json" -d \'{"url":"'+esc(url)+'"}\'</code>';
-    $("status").innerHTML='<div class="error">Payment required (HTTP 402). See the box above.</div>';
   }else{
     $("status").innerHTML='<div class="error">Error '+(r.status||"")+(data.error?": "+esc(data.error):"")+'</div>';}};
 </script>
@@ -1974,13 +2006,23 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_v1_filings(params)
             return
         if path == "/api/v1/video":
-            # GET answers the same 402 challenge as POST: the route is
-            # POST-only for work, but a bare GET must return payment
-            # terms (not 404) so x402 directories can probe it — the
-            # same auth-first rule as search and filings. Added
-            # 2026-11-30 after x402dash rejected registration with
-            # "Endpoint must return HTTP 402".
-            self._send_402_video(self._base_url())
+            # GET answers with the flow, not a 402: POST creates a job
+            # for free, and the $0.10 x402 payment is on the result
+            # fetch, GET /api/v1/video/jobs/<job_id>, once the job is
+            # done. There is nothing to pay for on this route itself
+            # (the 402 here was retired 2026-12-03 with paid
+            # creation).
+            self._send_json({
+                "endpoint": "/api/v1/video",
+                "method": "POST",
+                "body": {"url": "https://www.youtube.com/watch?v=..."},
+                "creates": "a video analysis job, free — 202 + job_id",
+                "result": ("GET /api/v1/video/jobs/<job_id>: free while "
+                           "the job is pending or failed; $0.10 USDC on "
+                           "Base via x402 (or an API key) once it is "
+                           "done, returning the transcript, summary, "
+                           "chapters and claims."),
+            })
             return
         if path == "/video":
             self._serve_video_page(user)
@@ -2350,14 +2392,19 @@ class Handler(BaseHTTPRequestHandler):
         base_url = self._base_url().rstrip("/")
         resource_url = base_url + "/api/v1/search"
         filings_url = base_url + "/api/v1/filings"
-        video_url = base_url + "/api/v1/video"
+        # No video entry: since 2026-12-03 POST /api/v1/video is free
+        # and the $0.10 is charged on the per-job result fetch, GET
+        # /api/v1/video/jobs/<job_id> — a URL that only exists once a
+        # job is created, so there is no fixed video URL to list here.
+        # The fetch terms live in the 402 challenge on the job URL
+        # itself and in the OpenAPI spec.
         doc = {
             "x402Version": 2,
             "version": 1,
             "name": "DeepSearch Pro",
             "description": X402_DESCRIPTION,
             "url": base_url,
-            "resources": [resource_url, filings_url, video_url],
+            "resources": [resource_url, filings_url],
             "endpoints": [
                 {
                     "url": resource_url,
@@ -2370,12 +2417,6 @@ class Handler(BaseHTTPRequestHandler):
                     "method": "GET",
                     "description": X402_FILINGS_DESCRIPTION,
                     "accepts": [filings_x402_requirements(base_url)],
-                },
-                {
-                    "url": video_url,
-                    "method": "POST",
-                    "description": X402_VIDEO_DESCRIPTION,
-                    "accepts": [video_x402_requirements(base_url)],
                 },
             ],
         }
@@ -2410,15 +2451,17 @@ class Handler(BaseHTTPRequestHandler):
             " on Base per call via x402; unpaid requests get HTTP 402.\n"
             f"- [Learning video layer]({base}/api/v1/video): POST"
             " /api/v1/video with JSON {\"url\": \"https://www.youtube.com"
-            "/watch?v=...\"} — full timestamped transcript, summary"
-            " with chapters, and every verifiable claim checked"
-            " against sources (SUPPORTED / CONTRADICTED / UNVERIFIED,"
-            " each with links and a timestamp). $0.10 USDC on Base per"
-            " video via x402; unpaid requests get HTTP 402. The job is"
-            " asynchronous: the 202 response carries a job_id, poll"
-            f" GET {base}/api/v1/video/jobs/<job_id> for the result."
-            " No ad-free playback: we do the learning, Firefox +"
-            " uBlock Origin (or YouTube Premium) does the blocking.\n"
+            "/watch?v=...\"} — creates a job, free; the 202 response"
+            " carries a job_id. Poll GET /api/v1/video/jobs/<job_id>"
+            " for the status (free while pending or failed). When the"
+            " job is done, that GET is the paid call — $0.10 USDC on"
+            " Base via x402 (or free under an API key) — and returns"
+            " the full timestamped transcript, summary with chapters,"
+            " and every verifiable claim checked against sources"
+            " (SUPPORTED / CONTRADICTED / UNVERIFIED, each with links"
+            " and a timestamp). No ad-free playback: we do the"
+            " learning, Firefox + uBlock Origin (or YouTube Premium)"
+            " does the blocking.\n"
             f"- [OpenAPI spec]({base}/openapi.json): full spec with"
             " x-payment-info on the paid operation.\n"
             f"- [Scam-check]({base}/scam-check): paste a suspicious"
@@ -2481,7 +2524,24 @@ class Handler(BaseHTTPRequestHandler):
                     "path": "/api/v1/video",
                     "url": base + "/api/v1/video",
                     "method": "POST",
-                    "description": X402_VIDEO_DESCRIPTION,
+                    "description": X402_VIDEO_DESCRIPTION + " Job creation"
+                                   " is free (202 + job_id); the $0.10 is"
+                                   " charged on the result fetch, GET "
+                                   "/api/v1/video/jobs/<job_id>, once the"
+                                   " job is done.",
+                    "price_usdc": "0.00",
+                    "network": X402_NETWORK,
+                    "asset": X402_ASSET,
+                    "payTo": X402_PAY_TO,
+                    "facilitator": X402_FACILITATOR,
+                },
+                {
+                    "path": "/api/v1/video/jobs/{job_id}",
+                    "url": base + "/api/v1/video/jobs/{job_id}",
+                    "method": "GET",
+                    "description": X402_VIDEO_FETCH_DESCRIPTION + " Free"
+                                   " while the job is pending or failed;"
+                                   " paid once it is done.",
                     "price_usdc": X402_VIDEO_PRICE_USDC,
                     "network": X402_NETWORK,
                     "asset": X402_ASSET,
@@ -2661,18 +2721,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data_out)
 
     # -- learning video layer (Feature 5) ---------------------------
-    def _send_402_video(self, base_url: str):
-        """x402 v2 challenge for /api/v1/video: 402 + PAYMENT-REQUIRED."""
-        challenge = video_x402_challenge_b64(base_url)
+    def _send_402_video_fetch(self, base_url: str, job_id: str):
+        """x402 v2 challenge for GET /api/v1/video/jobs/<id> when the
+        job is done: 402 + PAYMENT-REQUIRED, on the job URL itself —
+        the fetch is the paid call, so the challenge names that URL as
+        the resource."""
+        challenge = video_fetch_x402_challenge_b64(base_url, job_id)
         body = json.dumps({
             "error": "Payment required",
-            "message": ("This endpoint costs $0.10 USDC on Base per "
-                        "video analysis, paid via x402. Send a "
-                        "PAYMENT-SIGNATURE header (x402 v2; X-PAYMENT also "
-                        "accepted) or use an API key "
-                        "(?key= / X-API-Key)."),
+            "message": ("This finished video result costs $0.10 USDC on "
+                        "Base, paid via x402. Send a PAYMENT-SIGNATURE "
+                        "header (x402 v2; X-PAYMENT also accepted) or use "
+                        "an API key (?key= / X-API-Key). Job creation was "
+                        "free; this fetch is the paid call."),
             "x402Version": 2,
-            "accepts": [video_x402_requirements(base_url)],
+            "accepts": [video_fetch_x402_requirements(base_url, job_id)],
         }).encode()
         self.send_response(402)
         self.send_header("Content-Type", "application/json")
@@ -2682,14 +2745,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle_v1_video(self):
-        """POST /api/v1/video — create a video analysis job.
+        """POST /api/v1/video — create a video analysis job, FREE.
 
-        Auth FIRST, input validation second (same rule as search and
-        filings): an unpaid request gets the 402 challenge, not a 400.
-        The job is asynchronous — the home-server worker polls the
-        queue, does the transcript + summary + claim checks, and posts
-        the result back. The caller polls
-        GET /api/v1/video/jobs/<job_id> for it. Returns 202.
+        No payment is taken here: charging at creation was the
+        2026-12-03 bug — Chet Parker paid $0.10 and got a pending job
+        instead of a transcript. The $0.10 x402 payment is on the
+        result fetch, GET /api/v1/video/jobs/<job_id>, once the job is
+        done. Creation is rate-limited per IP (10/hour) so free
+        creation can't be farmed to burn worker time; API-key callers
+        are quota'd by can_api_call instead. The job is asynchronous
+        — the home-server worker polls the queue, does the transcript +
+        summary + claim checks, and posts the result back. Returns 202.
         """
         params = urllib.parse.parse_qs(
             urllib.parse.urlparse(self.path).query)
@@ -2703,25 +2769,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             record_api_call(user["id"])
         else:
-            payment_header = self._payment_header()
-            if not payment_header:
-                self._send_402_video(self._base_url())
+            ip = self._scam_client_ip()
+            now = time.time()
+            hits = [t for t in _VIDEO_RATE.get(ip, [])
+                    if now - t < VIDEO_RATE_WINDOW]
+            if len(hits) >= VIDEO_RATE_LIMIT:
+                self._send_json(
+                    {"error": "Rate limit reached (10 video jobs per "
+                              "hour per IP). Use an API key for higher "
+                              "volume."},
+                    status=429)
                 return
-            try:
-                payment_payload = json.loads(
-                    base64.b64decode(payment_header).decode())
-            except Exception:
-                self._send_402_video(self._base_url())
-                return
-            ok, detail = x402_verify_and_settle(
-                payment_payload, self._base_url(),
-                video_x402_requirements(self._base_url()))
-            if not ok:
-                self._send_json(detail, status=402)
-                return
-            settle_b64 = base64.b64encode(
-                json.dumps(detail).encode()).decode()
-            self._v1_payment_response = settle_b64
+            hits.append(now)
+            _VIDEO_RATE[ip] = hits
 
         body, err = self._read_json()
         if err:
@@ -2741,8 +2801,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         job_id = create_video_job(
             video_id, url.strip(), title,
-            "api_key" if user else "x402",
-            "0.00" if user else X402_VIDEO_PRICE_USDC)
+            "api_key" if user else "x402", "0.00")
         payload = {
             "job_id": job_id,
             "video_id": video_id,
@@ -2750,14 +2809,98 @@ class Handler(BaseHTTPRequestHandler):
             "status": "pending",
             "result_url": f"/api/v1/video/jobs/{job_id}",
             "paid_via": "api_key" if user else "x402",
-            "price_usdc": "0.00" if user else X402_VIDEO_PRICE_USDC,
-            "note": ("Processing is asynchronous and takes a few "
-                     "minutes. Poll result_url. Job state lives in "
-                     "this service's free-tier store and is lost if "
-                     "the service restarts before the job finishes."),
+            "price_usdc": "0.00",
+            "note": ("Job creation is free. Processing is asynchronous "
+                     "and takes a few minutes. Poll result_url for the "
+                     "status (free while pending or failed); once the "
+                     "job is done, that GET is the paid call — $0.10 "
+                     "USDC on Base via x402, or free under an API key — "
+                     "and returns the transcript, summary, chapters and "
+                     "claims. Job state lives in this service's free-tier "
+                     "store and is lost if the service restarts before "
+                     "the job finishes."),
         }
         data = json.dumps(payload).encode()
         self.send_response(202)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_video_job(self, job_id: str):
+        """GET /api/v1/video/jobs/<id> — poll status, fetch result.
+
+        Free while the job is pending, claimed, or failed: the caller
+        only needs the unguessable job id. Once the job is done, this
+        GET is the PAID call — $0.10 USDC on Base via x402 (or free
+        under an API key) — because the payment must buy the finished
+        product, not a pending job (Chet Parker / PayAPI, 2026-12-03).
+        A successful fetch payment is recorded on the job row.
+        """
+        row = get_video_job(job_id)
+        if not row:
+            self._send_json({"error": f"Unknown job id: {job_id}"},
+                            status=404)
+            return
+        status = row["status"]
+        if status in ("pending", "claimed"):
+            self._send_json({
+                "job_id": row["id"],
+                "video_id": row["video_id"],
+                "title": row["title"],
+                "status": status,
+                "created_at": row["created_at"],
+            })
+            return
+        if status == "failed":
+            self._send_json({
+                "job_id": row["id"],
+                "video_id": row["video_id"],
+                "title": row["title"],
+                "status": status,
+                "created_at": row["created_at"],
+                "error": row["error"] or "Worker failed without a reason.",
+            })
+            return
+        # Done — the paid fetch.
+        params = urllib.parse.parse_qs(
+            urllib.parse.urlparse(self.path).query)
+        key = (params.get("key", [""])[0]
+               or self.headers.get("X-API-Key", ""))
+        user = get_user_by_api_key(key) if key else None
+        if user:
+            allowed, msg = can_api_call(user)
+            if not allowed:
+                self._send_json({"error": msg}, status=429)
+                return
+            record_api_call(user["id"])
+        else:
+            base_url = self._base_url()
+            payment_header = self._payment_header()
+            if not payment_header:
+                self._send_402_video_fetch(base_url, job_id)
+                return
+            try:
+                payment_payload = json.loads(
+                    base64.b64decode(payment_header).decode())
+            except Exception:
+                self._send_402_video_fetch(base_url, job_id)
+                return
+            ok, detail = x402_verify_and_settle(
+                payment_payload, base_url,
+                video_fetch_x402_requirements(base_url, job_id))
+            if not ok:
+                self._send_json(detail, status=402)
+                return
+            settle_b64 = base64.b64encode(
+                json.dumps(detail).encode()).decode()
+            self._v1_payment_response = settle_b64
+            mark_video_job_paid(job_id)
+        payload = video_job_to_dict(row)
+        payload["paid_via"] = "api_key" if user else "x402"
+        payload["price_usdc"] = "0.00" if user else X402_VIDEO_PRICE_USDC
+        data = json.dumps(payload).encode()
+        self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         if not user and getattr(self, "_v1_payment_response", None):
@@ -2767,19 +2910,6 @@ class Handler(BaseHTTPRequestHandler):
                              self._v1_payment_response)
         self.end_headers()
         self.wfile.write(data)
-
-    def _handle_video_job(self, job_id: str):
-        """GET /api/v1/video/jobs/<id> — poll a job's status/result.
-
-        No payment needed here: the job id is an unguessable token,
-        and possession of it is the authorization.
-        """
-        row = get_video_job(job_id)
-        if not row:
-            self._send_json({"error": f"Unknown job id: {job_id}"},
-                            status=404)
-            return
-        self._send_json(video_job_to_dict(row))
 
     def _worker_auth_ok(self, method: str, job_id: str,
                         body: bytes) -> bool:
@@ -3127,19 +3257,15 @@ class Handler(BaseHTTPRequestHandler):
                 },
                 "/api/v1/video": {
                     "post": {
-                        "summary": "Learn from a YouTube video (pay-per-call)",
-                        "description": X402_VIDEO_DESCRIPTION + " The job "
-                            "is asynchronous: the 202 response carries a "
+                        "summary": "Learn from a YouTube video (free creation; $0.10 result fetch)",
+                        "description": X402_VIDEO_DESCRIPTION + " Job "
+                            "creation is free: the 202 response carries a "
                             "job_id; poll GET /api/v1/video/jobs/{job_id} "
-                            "for the transcript, summary, chapters and "
-                            "sourced claim verdicts.",
-                        "x-payment-info": {
-                            "scheme": "exact",
-                            "network": X402_NETWORK,
-                            "price": f"${X402_VIDEO_PRICE_USDC}",
-                            "asset": "USDC",
-                            "payTo": X402_PAY_TO,
-                        },
+                            "for the status (free while pending or failed). "
+                            "Once the job is done, that GET is the paid "
+                            "call — $0.10 USDC on Base via x402, or free "
+                            "under an API key — and returns the transcript, "
+                            "summary, chapters and sourced claim verdicts.",
                         "requestBody": {
                             "required": True,
                             "content": {"application/json": {"schema": {
@@ -3147,28 +3273,47 @@ class Handler(BaseHTTPRequestHandler):
                                 "properties": {"url": {
                                     "type": "string",
                                     "description": "YouTube video URL"}},
-                                "required": ["url"]}}}},
+                                "required": ["url"],
+                                "example": {"url": "https://www.youtube.com/"
+                                                   "watch?v=dQw4w9WgXcQ"}
+                                }}}},
                         "responses": {
                             "202": {"description": "Job created; poll the "
                                     "result URL."},
-                            "402": {"description": "Payment required (x402)."},
                             "400": {"description": "Missing/invalid URL."},
                             "404": {"description": "Video not found."},
+                            "429": {"description": "Rate limit (10 jobs/"
+                                    "hour per IP) or API quota."},
                         },
                     }
                 },
                 "/api/v1/video/jobs/{job_id}": {
                     "get": {
                         "summary": "Poll a video job's status and result",
+                        "description": "Free while the job is pending, "
+                            "claimed, or failed. Once it is done, this GET "
+                            "is the paid call ($0.10 USDC on Base via x402, "
+                            "or free under an API key) and returns the "
+                            "transcript, summary, chapters and claims.",
+                        "x-payment-info": {
+                            "scheme": "exact",
+                            "network": X402_NETWORK,
+                            "price": f"${X402_VIDEO_PRICE_USDC}",
+                            "asset": "USDC",
+                            "payTo": X402_PAY_TO,
+                        },
                         "parameters": [
                             {"name": "job_id", "in": "path",
                              "required": True,
                              "schema": {"type": "string"}}],
                         "responses": {
-                            "200": {"description": "Job status; when done, "
-                                    "the transcript, summary, chapters "
-                                    "and claims."},
+                            "200": {"description": "Job status; when done "
+                                    "and paid, the transcript, summary, "
+                                    "chapters and claims."},
+                            "402": {"description": "Payment required (x402) "
+                                    "for a finished result."},
                             "404": {"description": "Unknown job id."},
+                            "429": {"description": "API quota."},
                         },
                     }
                 },
