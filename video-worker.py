@@ -302,6 +302,30 @@ def _extract_json(text: str):
     return None
 
 
+def _unpack_summary(summary, chapters):
+    """Unpack a summary value that may itself be JSON.
+
+    The model sometimes returns the summary as a JSON string holding
+    {"summary": ..., "chapters": [...]} (double-encoded). Unpack one
+    level so callers get a plain-text summary and filled chapters
+    instead of a JSON string in `summary` and empty chapters (Chet,
+    Dec 4 2026). Plain-text summaries pass through unchanged.
+    """
+    if isinstance(summary, str):
+        try:
+            inner = json.loads(summary)
+        except ValueError:
+            inner = None
+        if isinstance(inner, dict):
+            if inner.get("summary"):
+                summary = inner["summary"]
+            if inner.get("chapters") is not None:
+                chapters = inner.get("chapters")
+    chapters = [c for c in (chapters or [])
+                if isinstance(c, dict) and "title" in c][:10]
+    return str(summary), chapters
+
+
 def summarize(transcript_text: str):
     """Summary + chapters. Returns (summary, chapters)."""
     prompt = (
@@ -315,11 +339,21 @@ def summarize(transcript_text: str):
     out = ollama(prompt)
     data = _extract_json(out)
     if isinstance(data, dict) and data.get("summary"):
-        chapters = data.get("chapters") or []
-        chapters = [c for c in chapters
-                    if isinstance(c, dict) and "title" in c][:10]
-        return str(data["summary"]), chapters
-    return out.strip()[:2000], []
+        return _unpack_summary(data["summary"], data.get("chapters"))
+    # Fallback: the output did not parse as {"summary": ...}. The
+    # whole output may be a JSON-encoded string holding the object —
+    # unwrap it once and try again before returning raw text.
+    raw = out.strip()
+    try:
+        unwrapped = json.loads(raw)
+    except ValueError:
+        unwrapped = None
+    if isinstance(unwrapped, str):
+        data2 = _extract_json(unwrapped)
+        if isinstance(data2, dict) and data2.get("summary"):
+            return _unpack_summary(data2["summary"],
+                                   data2.get("chapters"))
+    return raw[:2000], []
 
 
 def extract_claims(transcript_text: str):

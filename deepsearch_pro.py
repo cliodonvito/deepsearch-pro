@@ -45,6 +45,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -848,14 +849,13 @@ def _facilitator_call(endpoint: str, payload: dict):
         return 0, {"error": f"facilitator unreachable: {e}"}
 
 
-def x402_verify_and_settle(payment_payload: dict, base_url: str,
-                           requirements: dict = None):
-    """Verify a payment with the facilitator, then settle it.
+def x402_verify(payment_payload: dict, base_url: str,
+                requirements: dict = None):
+    """Verify a payment with the facilitator (no settle).
 
-    Returns (ok, detail_dict). The payment payload comes from the
-    client's PAYMENT-SIGNATURE (v2) or X-PAYMENT (v1) header (base64
-    JSON). The facilitator does the on-chain verification — this
-    server never touches private keys.
+    Returns (ok, detail_dict). Same /verify call as
+    x402_verify_and_settle used to make first. Verification does not
+    consume the payment nonce, so it is safe to call again on a retry.
     """
     requirements = requirements or x402_requirements(base_url)
     body = {
@@ -868,12 +868,102 @@ def x402_verify_and_settle(payment_payload: dict, base_url: str,
         reason = ver.get("invalidReason") or ver.get("error") \
             or f"verify failed (HTTP {status})"
         return False, {"error": f"Payment invalid: {reason}"}
+    return True, ver
+
+
+def x402_settle(payment_payload: dict, base_url: str,
+                requirements: dict = None):
+    """Settle a previously verified payment with the facilitator.
+
+    Returns (ok, detail_dict). Same /settle call as
+    x402_verify_and_settle used to make second. Call only once the
+    product is ready to return: settling consumes the payment nonce,
+    so a later re-verify of the same payment fails.
+    """
+    requirements = requirements or x402_requirements(base_url)
+    body = {
+        "x402Version": 2,
+        "paymentPayload": payment_payload,
+        "paymentRequirements": requirements,
+    }
     status, stl = _facilitator_call("/settle", body)
     if status != 200 or not stl.get("success"):
         reason = stl.get("errorReason") or stl.get("error") \
             or f"settle failed (HTTP {status})"
         return False, {"error": f"Payment settlement failed: {reason}"}
     return True, stl
+
+
+def x402_verify_and_settle(payment_payload: dict, base_url: str,
+                           requirements: dict = None):
+    """Verify a payment with the facilitator, then settle it.
+
+    Returns (ok, detail_dict). The payment payload comes from the
+    client's PAYMENT-SIGNATURE (v2) or X-PAYMENT (v1) header (base64
+    JSON). The facilitator does the on-chain verification — this
+    server never touches private keys. Still used by the filings and
+    video-fetch handlers, whose work is fast enough that a client
+    retry cannot overlap the settle; the slow search handler splits
+    the two calls instead (see _handle_v1_search).
+    """
+    requirements = requirements or x402_requirements(base_url)
+    ok, detail = x402_verify(payment_payload, base_url, requirements)
+    if not ok:
+        return False, detail
+    return x402_settle(payment_payload, base_url, requirements)
+
+
+# Idempotency for retried x402 search payments (Chet, Dec 4 2026).
+# A search fans out over many engines and takes tens of seconds, so a
+# client can time out and retry the SAME signed payment. The first
+# attempt settles it (consuming its nonce), so a retry that re-verifies
+# gets 402 "invalid_exact_evm_nonce_already_used" even though the
+# payment went through. A settled payment is recorded here by the
+# sha256 of its canonical payload; a retry is served the cached
+# results instead of re-verifying. Entries are capped (oldest
+# evicted) so a long-running server cannot grow the cache without
+# bound; a retry after eviction simply re-verifies, as before.
+_SETTLED_SEARCHES_MAX = 128
+_SETTLED_SEARCHES = {}          # pay_hash -> {"settle_b64": str, "body": bytes}
+_SETTLED_SEARCHES_GUARD = threading.Lock()
+_SETTLED_SEARCH_LOCKS = {}      # pay_hash -> threading.Lock
+
+
+def _settled_search_key(payment_payload: dict) -> str:
+    canonical = json.dumps(payment_payload, sort_keys=True,
+                           separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _settled_search_get(pay_hash: str):
+    with _SETTLED_SEARCHES_GUARD:
+        return _SETTLED_SEARCHES.get(pay_hash)
+
+
+def _settled_search_put(pay_hash: str, settle_b64: str, body: bytes):
+    with _SETTLED_SEARCHES_GUARD:
+        _SETTLED_SEARCHES[pay_hash] = {"settle_b64": settle_b64,
+                                       "body": body}
+        while len(_SETTLED_SEARCHES) > _SETTLED_SEARCHES_MAX:
+            _SETTLED_SEARCHES.pop(next(iter(_SETTLED_SEARCHES)))
+
+
+def _settled_search_lock_for(pay_hash: str) -> threading.Lock:
+    with _SETTLED_SEARCHES_GUARD:
+        lock = _SETTLED_SEARCH_LOCKS.get(pay_hash)
+        if lock is None:
+            lock = threading.Lock()
+            _SETTLED_SEARCH_LOCKS[pay_hash] = lock
+        return lock
+
+
+def _settled_search_lock_done(pay_hash: str, lock: threading.Lock):
+    # Drop the per-payment lock once its request is finished. The
+    # settled record (if any) is already cached, so a later retry hits
+    # the cache before ever reaching for a lock.
+    with _SETTLED_SEARCHES_GUARD:
+        if _SETTLED_SEARCH_LOCKS.get(pay_hash) is lock:
+            del _SETTLED_SEARCH_LOCKS[pay_hash]
 
 
 # ------------------------------------------- SEC filings (Feature 4)
@@ -3088,6 +3178,20 @@ class Handler(BaseHTTPRequestHandler):
         proto = self.headers.get("X-Forwarded-Proto", "https")
         return f"{proto}://{host}"
 
+    def _send_search_200(self, data: bytes, settle_b64: str):
+        """Send a 200 search response with the settle receipt.
+
+        Used by the x402 search path only (fresh result and cached
+        retry alike). The API-key path keeps its existing inline send.
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("PAYMENT-RESPONSE", settle_b64)
+        self.send_header("X-PAYMENT-RESPONSE", settle_b64)
+        self.end_headers()
+        self.wfile.write(data)
+
     def _handle_v1_search(self, params):
         # Auth FIRST, input validation second: an unpaid request to the
         # bare URL must get the 402 payment challenge, not a 400 for a
@@ -3104,7 +3208,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             record_api_call(user["id"])
         else:
-            # Auth path 2: x402 payment.
+            # Auth path 2: x402 payment. Order is verify -> run the
+            # search -> settle -> return (Chet's prescribed order,
+            # Dec 4 2026). Settling before the slow search meant a
+            # client that timed out and retried the same signed payment
+            # got a 402 on the re-verify: the first settle had already
+            # used the nonce. A retried payment is served from the
+            # settled cache instead of re-verifying, and concurrent
+            # retries of one payment are serialized on its per-hash
+            # lock. Nothing settles unless the 200 results go out.
             payment_header = self._payment_header()
             if not payment_header:
                 self._send_402(self._base_url())
@@ -3115,15 +3227,93 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send_402(self._base_url())
                 return
-            ok, detail = x402_verify_and_settle(
-                payment_payload, self._base_url())
-            if not ok:
-                self._send_json(detail, status=402)
+            pay_hash = _settled_search_key(payment_payload)
+            cached = _settled_search_get(pay_hash)
+            if cached is not None:
+                self._send_search_200(cached["body"],
+                                      cached["settle_b64"])
                 return
-            # Payment settled — remember the tx for the response header.
-            settle_b64 = base64.b64encode(
-                json.dumps(detail).encode()).decode()
-            self._v1_payment_response = settle_b64
+            lock = _settled_search_lock_for(pay_hash)
+            lock.acquire()
+            try:
+                cached = _settled_search_get(pay_hash)
+                if cached is not None:
+                    self._send_search_200(cached["body"],
+                                          cached["settle_b64"])
+                    return
+                ok, detail = x402_verify(payment_payload,
+                                         self._base_url())
+                if not ok:
+                    self._send_json(detail, status=402)
+                    return
+                # Validate BEFORE settling: a 400 must not take money.
+                # (Before this fix the payment settled first, so a
+                # missing ?q= still charged the caller.)
+                query = params.get("q", [""])[0].strip()
+                if not query:
+                    self._send_json(
+                        {"error": "Missing ?q= query parameter."},
+                        status=400)
+                    return
+                category = params.get("cat", ["all"])[0]
+                if category not in CATEGORIES:
+                    self._send_json(
+                        {"error": f"Unknown category: {category}. Valid: "
+                                  f"{', '.join(CATEGORIES)}"}, status=400)
+                    return
+                try:
+                    per_engine = int(params.get("per_engine", ["5"])[0]
+                                     or 5)
+                    limit = int(params.get("limit", ["50"])[0] or 50)
+                except ValueError:
+                    self._send_json(
+                        {"error": "per_engine and limit must be "
+                                  "integers."}, status=400)
+                    return
+                per_engine = max(1, min(per_engine, 10))
+                limit = max(1, min(limit, 200))
+                try:
+                    engines = CATEGORIES[category]
+                    results = search_all(query, engines=engines,
+                                         max_per_engine=per_engine)[:limit]
+                    if params.get("summarize", ["0"])[0] == "1":
+                        results = summarize_results(results, category)
+                except Exception as e:
+                    # Search failed: nothing settles, nobody pays for
+                    # a product that never arrived.
+                    self._send_json({"error": f"Search failed: {e}"},
+                                    status=502)
+                    return
+                ok, detail = x402_settle(payment_payload,
+                                         self._base_url())
+                if not ok:
+                    # Search ran but the settle failed: no results go
+                    # out and no money moved. The nonce is still
+                    # unspent, so a retry can still succeed.
+                    self._send_json(detail, status=402)
+                    return
+                settle_b64 = base64.b64encode(
+                    json.dumps(detail).encode()).decode()
+                clean = [{k: v for k, v in r.items()
+                          if not k.startswith("_")} for r in results]
+                payload = {
+                    "query": query,
+                    "category": category,
+                    "count": len(clean),
+                    "results": clean,
+                    "paid_via": "x402",
+                    "price_usdc": X402_PRICE_USDC,
+                }
+                data = json.dumps(payload).encode()
+                # Cache before releasing the lock: a retry arriving
+                # after this point must hit the cache, never re-verify.
+                _settled_search_put(pay_hash, settle_b64, data)
+                result = (data, settle_b64)
+            finally:
+                lock.release()
+                _settled_search_lock_done(pay_hash, lock)
+            self._send_search_200(result[0], result[1])
+            return
 
         query = params.get("q", [""])[0].strip()
         if not query:
