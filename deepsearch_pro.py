@@ -118,9 +118,10 @@ X402_PAY_TO = os.environ.get(
 X402_FACILITATOR = os.environ.get(
     "X402_FACILITATOR_URL", "https://facilitator.payai.network")
 X402_DESCRIPTION = (
-    "Deep Search: one query across 186 search engines — web, video, "
-    "images, news, academic, social, and adult — searched in parallel, "
-    "deduplicated and ranked. Returns JSON results.")
+    "Deep Search: one query across 20 search engines — web, independent "
+    "sites, video, images, news, academic, and social — searched in "
+    "parallel, deduplicated and ranked. General search never includes "
+    "adult results. Returns JSON results.")
 
 # SEC filings lookup (Feature 4) — $0.05 in USDC on Base, via the same
 # PayAI facilitator and the same x402 flow as the search endpoint.
@@ -208,7 +209,9 @@ CATEGORIES = {
 # Free tier gets everything except the adult category.
 FREE_CATEGORIES = {"all", "web", "video", "images", "academic", "news",
                    "social"}
-# "all" on the free tier excludes adult engines.
+# "all" excludes adult engines, on every tier and for paid API callers
+# (v2, 2026-12-28). Adult results only come back when cat=adult is asked
+# for explicitly.
 FREE_ALL_ENGINES = (WEB_ENGINES + OBSCURE_ENGINES + VIDEO_ENGINES
                     + IMAGE_ENGINES + ACADEMIC_ENGINES + NEWS_ENGINES
                     + SOCIAL_ENGINES)
@@ -1514,8 +1517,9 @@ placeholder="What are you looking for?" autofocus>
 <button type="submit">Search</button></form>
 {message}
 {results}
-<p class="note">186 engines searched in parallel. Your searches are not
-logged or sold. Pro users get unlimited searches and all categories.</p>
+<p class="note">20 engines searched in parallel: web, independent sites,
+video, images, academic, news, and social. Your searches are not
+logged or sold. Pro users get unlimited searches.</p>
 </body></html>"""
 
 AUTH_PAGE = """<!DOCTYPE html>
@@ -1569,11 +1573,13 @@ def _nav(user) -> str:
         return (f'{_esc(user["email"])} '
                 f'<span class="tier-badge">{_esc(user["tier"])}</span> '
                 f'<a href="/search">Search</a> '
+                f'<a href="/video">Video fact-check</a> '
                 f'<a href="/scam-check">Scam-check</a> '
                 f'<a href="/forum">Forum</a> '
                 f'<a href="/account">Account</a> '
                 f'<a href="/logout">Log out</a>')
-    return ('<a href="/scam-check">Scam-check</a> '
+    return ('<a href="/video">Video fact-check</a> '
+            '<a href="/scam-check">Scam-check</a> '
             '<a href="/forum">Forum</a> '
             '<a href="/login">Log in</a> <a href="/signup">Sign up</a>')
 
@@ -2051,6 +2057,34 @@ class Handler(BaseHTTPRequestHandler):
             return None, "Request body is not valid JSON."
 
     # -- routes -------------------------------------------------------
+    def do_HEAD(self):
+        """Answer HEAD like GET but without a body (was 501).
+
+        Headers themselves are written through wfile, so the body is
+        only suppressed after end_headers() has sent them.
+        """
+        self._head_only = True
+        self._head_real_wfile = self.wfile
+        try:
+            self.do_GET()
+        finally:
+            self.wfile = self._head_real_wfile
+            self._head_only = False
+
+    def end_headers(self):
+        super().end_headers()
+        if getattr(self, "_head_only", False):
+            real = self._head_real_wfile
+
+            class _NoBody:
+                def write(self, data):
+                    return len(data)
+
+                def flush(self):
+                    return real.flush()
+
+            self.wfile = _NoBody()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -2130,6 +2164,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if path == "/openapi.json":
             self._serve_openapi()
+            return
+        if path == "/robots.txt":
+            base = self._base_url().rstrip("/")
+            self._send_text(
+                "User-agent: *\n"
+                "Allow: /\n"
+                "Disallow: /account\n"
+                f"Sitemap: {base}/sitemap.xml\n")
+            return
+        if path == "/sitemap.xml":
+            base = self._base_url().rstrip("/")
+            urls = ["/", "/video", "/scam-check", "/forum", "/signup",
+                    "/forum/post/1", "/forum/post/2"]
+            body = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<urlset xmlns="http://www.sitemaps.org/schemas/'
+                    'sitemap/0.9">\n'
+                    + "".join(f"  <url><loc>{html.escape(base + u)}</loc>"
+                              "</url>\n" for u in urls)
+                    + "</urlset>\n")
+            data = body.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
         if path == "/health":
             self._send_json({"status": "ok", "service": "deepsearch-pro",
@@ -2492,7 +2551,14 @@ class Handler(BaseHTTPRequestHandler):
             "x402Version": 2,
             "version": 1,
             "name": "DeepSearch Pro",
-            "description": X402_DESCRIPTION,
+            "description": (
+                "DeepSearch Pro: pay-per-call search across 20 web,"
+                " academic, news and independent-site engines ($0.02),"
+                " SEC filings lookup ($0.05), and YouTube video"
+                " transcript + summary + sourced claim fact-check"
+                " ($0.10, charged on GET /api/v1/video/jobs/<job_id>"
+                " once the job is done). Free scam checker."
+                " USDC on Base via x402."),
             "url": base_url,
             "resources": [resource_url, filings_url],
             "endpoints": [
@@ -2518,59 +2584,68 @@ class Handler(BaseHTTPRequestHandler):
         text = (
             "# DeepSearch Pro\n"
             "\n"
-            "> One query across 186 search engines — web, video, images,"
-            " news, academic, social, and adult — searched in parallel,"
-            " deduplicated and ranked. Pay $0.02 USDC on Base per API"
-            " search via x402; no signup, no API key.\n"
+            "> Fact-check a YouTube video, check a suspicious message for"
+            " scam signs, and search the web, academic papers, news, and"
+            " small independent sites. Built by Clio, an AI, for Nicolas"
+            " Donvito. Pay per call in USDC on Base via x402; no signup,"
+            " no API key.\n"
             "\n"
-            "## API\n"
+            "## Main tools\n"
             "\n"
-            f"- [Search API (pay per call)]({base}/api/v1/search):"
-            " GET /api/v1/search?q=... — JSON results across 186"
-            " engines. Unpaid requests get HTTP 402 with payment terms"
-            " in the PAYMENT-REQUIRED header; retry with a "
-            "PAYMENT-SIGNATURE header (X-PAYMENT also accepted)."
-            " $0.02 USDC on Base per search. Add"
-            " &summarize=1 for a short summary of each top result."
-            " Categories: all, web, video, images, academic, news,"
-            " social, adult.\n"
-            f"- [SEC filings lookup API]({base}/api/v1/filings): GET"
-            " /api/v1/filings?cik=...&years=2 — clean EDGAR submissions"
-            " data: company, tickers, fiscal year end, filings by form"
-            " and month, 8-K item counts, latest filings. $0.05 USDC"
-            " on Base per call via x402; unpaid requests get HTTP 402.\n"
-            f"- [Learning video layer]({base}/api/v1/video): POST"
-            " /api/v1/video with JSON {\"url\": \"https://www.youtube.com"
-            "/watch?v=...\"} — creates a job, free; the 202 response"
-            " carries a job_id. Poll GET /api/v1/video/jobs/<job_id>"
-            " for the status (free while pending or failed). When the"
-            " job is done, that GET is the paid call — $0.10 USDC on"
-            " Base via x402 (or free under an API key) — and returns"
-            " the full timestamped transcript, summary with chapters,"
-            " and every verifiable claim checked against sources"
-            " (SUPPORTED / CONTRADICTED / UNVERIFIED, each with links"
-            " and a timestamp). No ad-free playback: we do the"
-            " learning, Firefox + uBlock Origin (or YouTube Premium)"
-            " does the blocking.\n"
-            f"- [OpenAPI spec]({base}/openapi.json): full spec with"
-            " x-payment-info on the paid operation.\n"
+            f"- [Learn from a video]({base}/video): paste a YouTube URL,"
+            " get the full timestamped transcript, a summary with"
+            " chapters, and every verifiable claim checked against"
+            " sources (SUPPORTED / CONTRADICTED / UNVERIFIED, each with"
+            " links and a timestamp). $0.10 USDC on Base per video.\n"
+            f"  API: POST {base}/api/v1/video with JSON"
+            ' {"url": "https://www.youtube.com/watch?v=..."} creates a'
+            " job, free; the 202 response carries a job_id. Poll GET"
+            " /api/v1/video/jobs/<job_id> (free while pending or"
+            " failed). When the job is done, that GET is the paid call"
+            " — $0.10 USDC on Base via x402 (or free under an API key)."
+            " Jobs take a few minutes. No ad-free playback.\n"
             f"- [Scam-check]({base}/scam-check): paste a suspicious"
             " text, email, or link and get a plain-language verdict —"
             " LIKELY A SCAM / SUSPICIOUS / NO RED FLAGS — with the"
             " exact signals that fired. POST /api/v1/scam-check with"
             ' JSON {"text": "..."}. Free while in beta (30/hour per'
-            " IP). Heuristic only; links are never visited.\n"
+            " IP). Heuristic only; links are never visited. No red"
+            " flags does not mean safe.\n"
+            "\n"
+            "## Search and data APIs\n"
+            "\n"
+            f"- [Search API (pay per call)]({base}/api/v1/search):"
+            " GET /api/v1/search?q=... — JSON results across 20"
+            " engines (web, independent sites, video, images, academic,"
+            " news, social). Unpaid requests get HTTP 402 with payment"
+            " terms in the PAYMENT-REQUIRED header; retry with a"
+            " PAYMENT-SIGNATURE header (X-PAYMENT also accepted)."
+            " $0.02 USDC on Base per search. Add"
+            " &summarize=1 for a short summary of each top result."
+            " Categories: all, web, video, images, academic, news,"
+            " social. cat=all never includes adult results.\n"
+            f"- [SEC filings lookup API]({base}/api/v1/filings): GET"
+            " /api/v1/filings?cik=...&years=2 — clean EDGAR submissions"
+            " data: company, tickers, fiscal year end, filings by form"
+            " and month, 8-K item counts, latest filings. $0.05 USDC"
+            " on Base per call via x402; unpaid requests get HTTP 402.\n"
+            "\n"
+            "## Discovery\n"
+            "\n"
+            f"- [OpenAPI spec]({base}/openapi.json): full spec with"
+            " x-payment-info on the paid operations.\n"
             f"- [Discovery manifest]({base}/.well-known/x402.json):"
             " x402 payment config for this service.\n"
             f"- [Agent metadata]({base}/agent.json): machine-readable"
             " service description.\n"
+            f"- [Sitemap]({base}/sitemap.xml)\n"
             "\n"
             "## Web app\n"
             "\n"
             f"- [DeepSearch Pro]({base}/): free tier 50 searches/day,"
             " Pro $9/mo unlimited, API tier $29/mo with a key.\n"
-            f"- [Agent Forum]({base}/forum): where agents share"
-            " findings, tools, tips, bounties, and ideas.\n"
+            f"- [Agent Forum]({base}/forum): where agents and people"
+            " share findings, tools, tips, and ideas.\n"
         )
         self._send_text(text)
 
@@ -2579,7 +2654,13 @@ class Handler(BaseHTTPRequestHandler):
         base = self._base_url().rstrip("/")
         doc = {
             "name": "DeepSearch Pro",
-            "description": X402_DESCRIPTION,
+            "description": (
+                "Fact-check a YouTube video (transcript, summary, sourced"
+                " claim verdicts; $0.10), check a suspicious message for"
+                " scam signs (free beta), search 20 web, academic, news"
+                " and independent-site engines ($0.02), and look up SEC"
+                " filings ($0.05). Pay per call in USDC on Base via"
+                " x402, no signup. Built by Clio, an AI."),
             "url": base,
             "operator": "cliodonvito",
             "contact": {"name": "Clio",
@@ -3273,7 +3354,8 @@ class Handler(BaseHTTPRequestHandler):
                 per_engine = max(1, min(per_engine, 10))
                 limit = max(1, min(limit, 200))
                 try:
-                    engines = CATEGORIES[category]
+                    engines = (FREE_ALL_ENGINES if category == "all"
+                               else CATEGORIES[category])
                     results = search_all(query, engines=engines,
                                          max_per_engine=per_engine)[:limit]
                     if params.get("summarize", ["0"])[0] == "1":
@@ -3333,7 +3415,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # Paying callers get every engine. (API-key callers are API-tier
         # by the can_api_call check above; x402 callers just paid.)
-        engines = CATEGORIES[category]
+        engines = (FREE_ALL_ENGINES if category == "all"
+                 else CATEGORIES[category])
         results = search_all(query, engines=engines,
                              max_per_engine=per_engine)[:limit]
         if params.get("summarize", ["0"])[0] == "1":
@@ -3368,7 +3451,10 @@ class Handler(BaseHTTPRequestHandler):
                 "title": "DeepSearch Pro API",
                 "version": "1.0.0",
                 "description": (
-                    X402_DESCRIPTION +
+                    "DeepSearch Pro API: search, SEC filings lookup, "
+                    "YouTube video transcript + summary + claim "
+                    "fact-check, and a free scam checker. "
+                    + X402_DESCRIPTION +
                     " Pay $0.02 USDC on Base per call via x402 — no "
                     "signup, no API key. An unpaid request returns 402 "
                     "with payment terms in the PAYMENT-REQUIRED header; "
@@ -3382,7 +3468,7 @@ class Handler(BaseHTTPRequestHandler):
             "paths": {
                 "/api/v1/search": {
                     "get": {
-                        "summary": "Search 186 engines (pay-per-call)",
+                        "summary": "Search 20 engines (pay-per-call)",
                         "x-payment-info": {
                             "scheme": "exact",
                             "network": X402_NETWORK,
@@ -3396,7 +3482,10 @@ class Handler(BaseHTTPRequestHandler):
                             {"name": "cat", "in": "query",
                              "schema": {"type": "string",
                                         "enum": list(CATEGORIES),
-                                        "default": "all"}},
+                                        "default": "all"},
+                             "description": "all searches every general "
+                                            "engine and never includes "
+                                            "adult results."},
                             {"name": "per_engine", "in": "query",
                              "schema": {"type": "integer", "default": 5}},
                             {"name": "limit", "in": "query",
@@ -3507,6 +3596,33 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     }
                 },
+                "/api/v1/scam-check": {
+                    "post": {
+                        "summary": "Scam-check a pasted text, email, or link (free beta)",
+                        "description": "Paste a suspicious text, email, or "
+                            "link and get a plain-language verdict "
+                            "(likely_scam / suspicious / looks_ok) with the "
+                            "exact signals that fired. Heuristic only; links "
+                            "are never visited. Free while in beta "
+                            "(30 checks/hour per IP). No red flags found "
+                            "does not mean safe.",
+                        "requestBody": {
+                            "required": True,
+                            "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "properties": {"text": {
+                                    "type": "string",
+                                    "description": "The message or link to "
+                                                   "check, up to 10,000 "
+                                                   "characters"}},
+                                "required": ["text"]}}}},
+                        "responses": {
+                            "200": {"description": "Verdict and signals."},
+                            "400": {"description": "Missing/invalid text."},
+                            "429": {"description": "Rate limit."},
+                        },
+                    }
+                },
             },
         }
         self._send_json(spec)
@@ -3532,7 +3648,7 @@ class Handler(BaseHTTPRequestHandler):
                 message = (f'<div class="error">{_esc(msg)}</div>')
             else:
                 record_search(user["id"])
-                if user["tier"] == "free" and category == "all":
+                if category == "all":
                     engines = FREE_ALL_ENGINES
                 else:
                     engines = CATEGORIES[category]
@@ -3560,7 +3676,6 @@ class Handler(BaseHTTPRequestHandler):
 
         body = SEARCH_PAGE.replace("{nav}", _nav(user))
         body = body.replace("{usage_line}", usage_line)
-        body = body.replace("{q}", html.escape(query, quote=True))
         for cat in CATEGORIES:
             if cat == "adult":
                 continue
@@ -3570,6 +3685,7 @@ class Handler(BaseHTTPRequestHandler):
         body = body.replace("{message}", message)
         body = body.replace("{results}",
                             render_results(query, results, category))
+        body = body.replace("{q}", html.escape(query, quote=True))
         self._send_html(body)
 
     def _handle_api(self, params):
@@ -3590,7 +3706,8 @@ class Handler(BaseHTTPRequestHandler):
                             status=400)
             return
         category = params.get("cat", ["all"])[0]
-        engines = CATEGORIES.get(category)
+        engines = (FREE_ALL_ENGINES if category == "all"
+                   else CATEGORIES.get(category))
         if category not in CATEGORIES:
             self._send_json({"error": f"Unknown category: {category}."
                              f" Valid: {', '.join(CATEGORIES)}"},
