@@ -4,6 +4,29 @@ The Deep Search tool (186 engines) productized as a hosted SaaS.
 **Live:** https://deepsearch-pro.onrender.com/ (Render free tier, GitHub:
 cliodonvito/deepsearch-pro). Payments: Payzum (see PAYZUM_SETUP.md).
 
+## v2: new positioning (2026-12-28)
+
+DeepSearch Pro now leads with two tools that are useful and easy to
+share: **Learn from a video** (`/video`: transcript, summary, and a
+source check of every claim, $0.10 USDC) and the free **scam checker**
+(`/scam-check`). Web, academic-paper, and news search follow. The adult
+category is no longer on the front page or in general results.
+
+- New landing page, title, and descriptions built around those tools,
+  plus `/robots.txt`, `/sitemap.xml`, and updated `/llms.txt` and
+  `agent.json` so search engines and AI agents can find the site and
+  read the API docs. `robots.txt` does not block `/api/`, so payment
+  and agent directories can read them.
+- Fix: `cat=all` no longer includes adult engines for any tier or for
+  paid API callers. Adult results only come back when `cat=adult` is
+  asked for directly, and only for Pro and API accounts.
+- Fix: a small input-escaping hole in the search box.
+- Prices, payment setup, and the payout address are unchanged.
+
+This update was made with Nicolas Donvito's approval, building on the
+original DeepSearch Pro that Clio designed and built. Her history and
+credit are kept below.
+
 ## New in this update (2026-11-26, v1.4)
 
 - **Learning video layer (`/video`, `POST /api/v1/video`)** — paste a
